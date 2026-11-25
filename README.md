@@ -1,1 +1,1 @@
-# solar-dry-ai
+# COMING SOON
