@@ -63,6 +63,7 @@ struct Stream {
   uint64_t lastTime;
   uint32_t received, lost;
   uint16_t hz;
+  bool inSession;
 };
 
 struct Session {
@@ -88,7 +89,7 @@ uint32_t product, ranges[2], busErrors, badPackets;
 uint8_t address;
 bool configured;
 uint64_t configuredAt;
-uint32_t reportBaseline[2], gapBaseline[2];
+uint32_t reportBaseline[2];
 
 uint32_t oldest() {
   return run.frames > capacity ? run.frames - capacity : 0;
@@ -114,7 +115,8 @@ void appendSample(const Report *a, const Report *g) {
     ++run.imuGaps;
     return;
   }
-  if (run.last && stamp - run.last > periodUs + toleranceUs) {
+  const uint64_t previous = run.last ? run.last : run.start;
+  if (stamp > previous + periodUs + toleranceUs) {
     run.pendingFlags |= timeGap;
     ++run.imuGaps;
   }
@@ -179,7 +181,7 @@ void acceptReport(const uint8_t *p, uint64_t stamp, bool estimated) {
   if (s.size == 8) matchReports(stamp);
   Report &r = s.pending[s.size++];
   r = {stamp, {}, p[1], uint8_t(p[2] & 3), uint8_t(estimated ? estimatedTime : 0)};
-  if (s.lastTime) {
+  if (run.running && s.inSession && stamp >= run.start) {
     const uint8_t missed = uint8_t(r.seq - s.lastSeq - 1);
     if (missed) {
       s.lost += missed;
@@ -192,6 +194,7 @@ void acceptReport(const uint8_t *p, uint64_t stamp, bool estimated) {
     if (r.axis[i] == INT16_MAX || r.axis[i] == INT16_MIN ||
         (limit && uint32_t(abs(int(r.axis[i]))) >= limit)) r.flags |= clipped;
   }
+  s.inSession = run.running && stamp >= run.start;
   s.lastTime = stamp;
   s.lastSeq = r.seq;
   ++s.received;
@@ -203,6 +206,8 @@ void stopSession(const char *reason) {
   seal();
   run.running = false;
   run.stop = nowUs();
+  const uint64_t previous = run.last ? run.last : run.start;
+  if (run.stop > previous + periodUs + toleranceUs) ++run.imuGaps;
   run.reason = reason;
 }
 
@@ -262,7 +267,7 @@ int readPacket() {
   packetTime = timeEstimated ? start : edge;
   if (Wire.requestFrom(address, size_t(4)) != 4) return -1;
   uint8_t header[4];
-  Wire.readBytes(header, 4);
+  if (Wire.readBytes(header, 4) != 4) return -1;
   const uint16_t length = get16(header) & 0x7fff;
   if (!length) return 0;
   if (length < 4 || length > sizeof(packet)) return -1;
@@ -275,7 +280,7 @@ int readPacket() {
     if (Wire.readBytes(packet + offset, chunk - skip) != chunk - skip) return -1;
     offset += chunk - skip;
   }
-  if (memcmp(packet, header, 4) != 0) return -1;
+  if ((get16(packet) & 0x7fff) != length || packet[2] != header[2] || packet[3] != header[3]) return -1;
   return length;
 }
 
@@ -319,6 +324,7 @@ void offline() {
   for (Stream &s : streams) {
     s.size = 0;
     s.lastTime = 0;
+    s.inSession = false;
     s.hz = 0;
   }
   latestTime = 0;
@@ -497,7 +503,31 @@ class ConnectionEvents : public BLEServerCallbacks {
   }
 };
 
+portMUX_TYPE snapshotLock = portMUX_INITIALIZER_UNLOCKED;
+char statusText[480], infoText[220], previewText[80];
+
+void cacheText(char *target, size_t capacityBytes, const char *text) {
+  const size_t length = min(strlen(text), capacityBytes - 1);
+  portENTER_CRITICAL(&snapshotLock);
+  memcpy(target, text, length);
+  target[length] = 0;
+  portEXIT_CRITICAL(&snapshotLock);
+}
+
 class AttributeEvents : public BLECharacteristicCallbacks {
+  void onRead(BLECharacteristic *source) override {
+    const char *text = nullptr;
+    if (source == attr[Gait::Status]) text = statusText;
+    if (source == attr[Info]) text = infoText;
+    if (source == attr[Preview]) text = previewText;
+    if (!text) return;
+    char snapshot[sizeof(statusText)];
+    portENTER_CRITICAL(&snapshotLock);
+    memcpy(snapshot, text, strlen(text) + 1);
+    portEXIT_CRITICAL(&snapshotLock);
+    source->setValue(snapshot);
+  }
+
   void onSubscribe(BLECharacteristic *source, ble_gap_conn_desc *, uint16_t value) override {
     for (int id = 0; id < Total; ++id) {
       if (source != attr[id]) continue;
@@ -532,20 +562,20 @@ void updateStatus() {
     bootId, run.id, run.side ? run.side : '-', run.running ? "RUN" : (run.reason ? run.reason : "IDLE"),
     configured ? "ON" : (address ? "INIT" : "ABSENT"), address, ready(now) && !lowBattery,
     run.samples, run.frames, oldest(), partial.count, run.incomplete, run.imuGaps, run.resets,
-    streams[0].lost - gapBaseline[0], streams[1].lost - gapBaseline[1], streams[0].hz, streams[1].hz,
+    streams[0].lost, streams[1].lost, streams[0].hz, streams[1].hz,
     busErrors, badPackets, run.txErrors, rejected.load(), run.start, run.stop, ESP.getFreeHeap(), ESP.getMinFreeHeap());
-  attr[Status]->setValue(s);
+  cacheText(statusText, sizeof(statusText), s);
   snprintf(s, sizeof(s),
     "fw=1.0 proto=1 part=%08lX reports=01,02 q=8,9 units=m/s2,rad/s axes=XYZ,XYZ "
     "rangeQ=%lu,%lu target_us=10000 tolerance_us=5000 tick_us=1 capacity=%u",
     product, ranges[0], ranges[1], capacity);
-  attr[Info]->setValue(s);
+  cacheText(infoText, sizeof(infoText), s);
   if (ready(now)) {
     snprintf(s, sizeof(s), "a=%d,%d,%d g=%d,%d,%d", latest[0], latest[1], latest[2], latest[3], latest[4], latest[5]);
   } else {
     strcpy(s, "NO_PAIR");
   }
-  attr[Preview]->setValue(s);
+  cacheText(previewText, sizeof(previewText), s);
 }
 
 void answer(const char *message) {
@@ -639,7 +669,8 @@ void beginSession(uint32_t id, char side) {
   if (live.total || replay.total || (liveEnabled && liveCursor < run.frames)) return answer("DRAINING");
   for (int i = 0; i < 2; ++i) {
     streams[i].size = 0;
-    gapBaseline[i] = streams[i].lost;
+    streams[i].lost = 0;
+    streams[i].inSession = false;
   }
   run = {};
   run.id = id;
@@ -745,6 +776,9 @@ bool startBluetooth() {
   attr[Result]->setValue("IDLE");
   checkPower();
   updateStatus();
+  attr[Status]->setValue(statusText);
+  attr[Info]->setValue(infoText);
+  attr[Preview]->setValue(previewText);
   if (!service->start()) return false;
   server->start();
   if (!server->isStarted()) return false;
