@@ -1,0 +1,24 @@
+[package]
+name = "radict-sensor"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "radict-sensor"
+test = false
+bench = false
+
+[dependencies]
+heapless = "0.9"
+
+[target.riscv32imc-unknown-none-elf.dependencies]
+esp-bootloader-esp-idf = { version = "0.7", features = ["esp32c3"] }
+esp-hal = { version = "=1.3.0", features = ["esp32c3", "unstable"] }
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
