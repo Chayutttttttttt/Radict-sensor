@@ -1,6 +1,0 @@
-[build]
-target = "riscv32imc-unknown-none-elf"
-
-[target.riscv32imc-unknown-none-elf]
-runner = "espflash flash --chip esp32c3 --monitor"
-rustflags = ["-C", "link-arg=-Tlinkall.x"]

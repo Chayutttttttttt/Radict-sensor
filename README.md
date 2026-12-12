@@ -1,37 +1,17 @@
 # Radict Sensor · XIAO ESP32-C3
 
-เฟิร์มแวร์ทดสอบ USB Serial สำหรับ Seeed Studio XIAO ESP32-C3 เขียนด้วย Rust แบบ `no_std` ใช้ USB Serial/JTAG ในชิปผ่านพอร์ต USB-C ของบอร์ด ยังไม่มีการอ่านเซนเซอร์หรือส่งข้อมูลผ่านเครือข่าย
+เฟิร์มแวร์ Arduino C++ สำหรับทดสอบ USB Serial ของ Seeed Studio XIAO ESP32-C3 ส่งข้อความพร้อมเลขลำดับผ่าน USB-C ประมาณทุก 1 วินาที ใช้เฉพาะไลบรารีที่มากับ Arduino-ESP32 รุ่นนี้ยังไม่มีการอ่านเซนเซอร์หรือส่งข้อมูลผ่านเครือข่าย
 
-## เตรียมเครื่อง
+## ใช้งานด้วย Arduino IDE
 
-ติดตั้ง [Rust ผ่าน rustup](https://rustup.rs/) แล้วเปิดเทอร์มินัลในโฟลเดอร์โปรเจกต์ ใช้ Rust stable 1.100 ขึ้นไป ไฟล์ `rust-toolchain.toml` ตั้งค่า target `riscv32imc-unknown-none-elf` ให้โดยอัตโนมัติ
+1. ติดตั้ง Arduino IDE 2 และเพิ่ม URL ด้านล่างใน **Preferences → Additional Boards Manager URLs** หากยังไม่มีแพ็กเกจ ESP32
 
-ติดตั้ง [espflash](https://github.com/esp-rs/espflash/releases/tag/v4.7.0) จากไฟล์สำหรับระบบปฏิบัติการของคุณและเพิ่มลงใน PATH หรือใช้ Cargo
+   `https://espressif.github.io/arduino-esp32/package_esp32_index.json`
 
-```sh
-cargo install espflash --version 4.7.0 --locked
-```
-
-## ตรวจโค้ดโดยไม่ต้องต่อบอร์ด
-
-```sh
-cargo test --locked --lib --target host-tuple
-cargo build --locked --release
-```
-
-ชุดทดสอบบนคอมพิวเตอร์ตรวจข้อความ เลขลำดับ และการส่งรอบถัดไปเมื่อเขียนไม่สำเร็จ การตรวจพอร์ตและระยะเวลาส่งจริงต้องทำบนบอร์ด
-
-## แฟลชและดูผล
-
-1. ใช้สาย USB-C ที่ส่งข้อมูลได้ ต่อบอร์ดเข้ากับคอมพิวเตอร์โดยตรง ไม่ต้องต่อสาย UART เพิ่ม พอร์ตนี้ใช้ GPIO19 (D+) และ GPIO18 (D−)
-2. ปิดโปรแกรมที่ใช้พอร์ตเดียวกัน ตรวจด้วย `espflash list-ports` และเลือกพอร์ตของ XIAO หากโปรแกรมถาม
-3. เมื่อพร้อมเขียนทับเฟิร์มแวร์เดิม ให้รันคำสั่งนี้เพื่อแฟลชและเปิด Serial Monitor
-
-```sh
-cargo run --locked --release
-```
-
-ตัวอย่างข้อความที่ควรเห็นประมาณหนึ่งบรรทัดต่อวินาที
+2. เปิด **Boards Manager** แล้วติดตั้ง **esp32 by Espressif Systems** เวอร์ชัน `3.3.13` ที่ใช้ทดสอบ
+3. เปิด [RadictSensor/RadictSensor.ino](RadictSensor/RadictSensor.ino) เลือกบอร์ด **XIAO_ESP32C3** และตั้ง **USB CDC On Boot → Enabled**
+4. ต่อบอร์ดด้วยสาย USB-C ที่ส่งข้อมูลได้ เลือกพอร์ตของบอร์ด แล้วกด **Upload** เมื่อพร้อมเขียนทับเฟิร์มแวร์เดิม
+5. เปิด **Serial Monitor** ที่ 115200 baud ควรเห็นข้อความลักษณะนี้
 
 ```text
 Radict XIAO ESP32-C3 seq=0
@@ -39,14 +19,40 @@ Radict XIAO ESP32-C3 seq=1
 Radict XIAO ESP32-C3 seq=2
 ```
 
-เลขเริ่มที่ 0 เมื่อบูต นับทุกรอบที่พยายามส่ง และวนกลับเป็น 0 หลัง 4294967295 หากเปิดพอร์ตช้าหรือหยุดอ่านชั่วคราว เลขที่เห็นอาจข้ามได้ ไดรเวอร์จำกัดเวลารอส่งไว้ที่ 50 มิลลิวินาทีตามค่าเริ่มต้น เฟิร์มแวร์จะส่งเลขถัดไปในรอบใหม่
+เลขลำดับเริ่มที่ 0 ตอนบูตและวนกลับเป็น 0 หลัง 4294967295 บอร์ดนับทุกรอบที่พยายามส่งแม้ไม่ได้เปิด Serial Monitor จึงอาจเห็นเลขเริ่มต้นสูงกว่า 0 หรือข้ามบางเลขเมื่อเปิดพอร์ตใหม่
 
-ถ้าไม่พบพอร์ต ให้ลองเปลี่ยนสาย กด BOOT ค้างไว้ขณะเสียบ USB แล้วปล่อย BOOT จากนั้นตรวจพอร์ตและแฟลชใหม่ หากหลังแฟลชยังอยู่ในโหมดดาวน์โหลด ให้กด RESET หนึ่งครั้ง แล้วเปิด `espflash monitor` อีกครั้งหลังปิดโปรแกรมที่ใช้พอร์ตนั้น
+ถ้าไม่พบพอร์ต ให้ลองเปลี่ยนสาย USB หรือกด BOOT ค้างไว้ขณะเสียบสายแล้วปล่อย จากนั้นเลือกพอร์ตและอัปโหลดอีกครั้ง หากบอร์ดยังอยู่ในโหมดดาวน์โหลดหลังอัปโหลด ให้กด RESET หนึ่งครั้ง
 
-## โครงสร้าง
+## ใช้งานด้วย Arduino CLI
 
-- [src/main.rs](src/main.rs) ตั้งค่า USB และกำหนดรอบส่งด้วยนาฬิกาของชิป
-- [src/lib.rs](src/lib.rs) สร้างข้อความลงในบัฟเฟอร์ 64 ไบต์และทดสอบการนับ
-- [.cargo/config.toml](.cargo/config.toml) กำหนด target และคำสั่งแฟลชสำหรับ ESP32-C3
+รันจากโฟลเดอร์หลักของโปรเจกต์ ติดตั้งแพ็กเกจบอร์ดครั้งแรกด้วยคำสั่งเหล่านี้
 
-ไดรเวอร์ USB ใช้ฟีเจอร์ `unstable` ของ `esp-hal` จึงระบุเวอร์ชัน 1.3.0 ไว้ใน Cargo.toml และเก็บ Cargo.lock เพื่อให้ build ซ้ำได้ด้วย Rust stable
+```sh
+arduino-cli core update-index --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+arduino-cli core install esp32:esp32@3.3.13 --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+```
+
+ตรวจ build โดยไม่ต้องต่อบอร์ดได้ด้วยคำสั่งนี้
+
+```sh
+arduino-cli compile --fqbn esp32:esp32:XIAO_ESP32C3 --warnings all --output-dir build RadictSensor
+```
+
+เมื่อต่อบอร์ดแล้ว ตรวจพอร์ตด้วย `arduino-cli board list` แทนที่ `/dev/ttyACM0` ด้วยพอร์ตที่พบ เช่น `COM5` บน Windows
+
+```sh
+arduino-cli upload --fqbn esp32:esp32:XIAO_ESP32C3 --port /dev/ttyACM0 --input-dir build RadictSensor
+arduino-cli monitor --port /dev/ttyACM0 --config baudrate=115200
+```
+
+## ทดสอบบนคอมพิวเตอร์
+
+[tests/heartbeat.cpp](tests/heartbeat.cpp) จำลอง Serial และเวลาเพื่อทดสอบโค้ดในสเก็ตช์โดยตรง ครอบคลุมข้อความและ CRLF การเขียนล้มเหลว การวนเลขลำดับและเวลา รวมถึงกรณีที่การส่งใช้เวลานานกว่าหนึ่งรอบ
+
+```sh
+mkdir -p build
+g++ -std=c++17 -Wall -Wextra -Werror -pedantic tests/heartbeat.cpp -o build/heartbeat
+./build/heartbeat
+```
+
+โปรแกรมทดสอบจะจบด้วยรหัส 0 เมื่อผ่านทุกกรณี การยืนยันพอร์ต USB และระยะเวลาส่งจริงต้องใช้บอร์ด
