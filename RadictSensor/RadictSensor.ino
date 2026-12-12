@@ -1,22 +1,63 @@
-#include <inttypes.h>
+#include <BLEDevice.h>
+#include <BLEServer.h>
 
-#if !ARDUINO_USB_CDC_ON_BOOT || !ARDUINO_USB_MODE
-#error "Select XIAO_ESP32C3 and enable USB CDC On Boot"
-#endif
+const char deviceName[] = "Radict Sensor";
+const char serviceUuid[] = "ee0adee2-7ab4-4f26-b665-eede2ac74abf";
+const char heartbeatUuid[] = "530971ee-c6da-4e29-bb89-deb791553b82";
 
-constexpr uint32_t intervalMs = 1000;
+BLECharacteristic *heartbeat = nullptr;
 uint32_t sequence = 0;
 
+bool startBluetooth() {
+  if (!BLEDevice::init(deviceName)) {
+    return false;
+  }
+
+  BLEServer *server = BLEDevice::createServer();
+  if (!server) {
+    return false;
+  }
+  server->advertiseOnDisconnect(true);
+
+  BLEService *service = server->createService(serviceUuid);
+  if (!service) {
+    return false;
+  }
+
+  heartbeat = service->createCharacteristic(
+    heartbeatUuid, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY
+  );
+  if (!heartbeat) {
+    return false;
+  }
+  heartbeat->setValue("seq=0");
+  if (!service->start()) {
+    return false;
+  }
+
+  server->start();
+  if (!server->isStarted()) {
+    return false;
+  }
+
+  BLEAdvertising *advertising = BLEDevice::getAdvertising();
+  if (!advertising) {
+    return false;
+  }
+  advertising->addServiceUUID(serviceUuid);
+  advertising->setScanResponse(true);
+  return advertising->start();
+}
+
 void setup() {
-  Serial.begin(115200);
-  Serial.setTxTimeoutMs(2);
+  if (!startBluetooth()) {
+    delay(5000);
+    ESP.restart();
+  }
 }
 
 void loop() {
-  const uint32_t start = millis();
-  Serial.printf("Radict XIAO ESP32-C3 seq=%" PRIu32 "\r\n", sequence++);
-  const uint32_t elapsed = millis() - start;
-  if (elapsed < intervalMs) {
-    delay(intervalMs - elapsed);
-  }
+  delay(1000);
+  heartbeat->setValue(String("seq=") + ++sequence);
+  heartbeat->notify();
 }

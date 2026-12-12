@@ -1,58 +1,39 @@
 # Radict Sensor · XIAO ESP32-C3
 
-เฟิร์มแวร์ Arduino C++ สำหรับทดสอบ USB Serial ของ Seeed Studio XIAO ESP32-C3 ส่งข้อความพร้อมเลขลำดับผ่าน USB-C ประมาณทุก 1 วินาที ใช้เฉพาะไลบรารีที่มากับ Arduino-ESP32 รุ่นนี้ยังไม่มีการอ่านเซนเซอร์หรือส่งข้อมูลผ่านเครือข่าย
+โค้ดทั้งหมดอยู่ใน [RadictSensor.ino](RadictSensor/RadictSensor.ino) ไฟล์เดียว บอร์ดส่งเลขทดสอบผ่าน Bluetooth Low Energy (BLE) ประมาณทุก 1 วินาที โดยไม่ใช้ Wi-Fi หรือ Serial Monitor เลขนี้นับรอบการทำงานของบอร์ด ยังไม่มีการอ่านเซนเซอร์จริง
 
-## ใช้งานด้วย Arduino IDE
+## อัปโหลดด้วย Arduino IDE
 
-1. ติดตั้ง Arduino IDE 2 และเพิ่ม URL ด้านล่างใน **Preferences → Additional Boards Manager URLs** หากยังไม่มีแพ็กเกจ ESP32
+1. เปิด Arduino IDE 2 หากยังไม่มีบอร์ด ESP32 ให้เพิ่ม URL นี้ใน **Preferences → Additional Boards Manager URLs**
 
    `https://espressif.github.io/arduino-esp32/package_esp32_index.json`
 
-2. เปิด **Boards Manager** แล้วติดตั้ง **esp32 by Espressif Systems** เวอร์ชัน `3.3.13` ที่ใช้ทดสอบ
-3. เปิด [RadictSensor/RadictSensor.ino](RadictSensor/RadictSensor.ino) เลือกบอร์ด **XIAO_ESP32C3** และตั้ง **USB CDC On Boot → Enabled**
-4. ต่อบอร์ดด้วยสาย USB-C ที่ส่งข้อมูลได้ เลือกพอร์ตของบอร์ด แล้วกด **Upload** เมื่อพร้อมเขียนทับเฟิร์มแวร์เดิม
-5. เปิด **Serial Monitor** ที่ 115200 baud ควรเห็นข้อความลักษณะนี้
+2. ติดตั้ง **esp32 by Espressif Systems** เวอร์ชัน `3.3.13` จาก **Boards Manager** ใช้ไลบรารี BLE ที่มากับแพ็กเกจได้เลย
+3. เปิด `RadictSensor/RadictSensor.ino` เลือกบอร์ด **XIAO_ESP32C3** ต่อสาย USB-C ที่ส่งข้อมูลได้ แล้วเลือกพอร์ตของบอร์ด
+4. กด **Verify** เพื่อตรวจโค้ด จากนั้นกด **Upload** เมื่อพร้อมเขียนทับเฟิร์มแวร์เดิม หลังอัปโหลด บอร์ดใช้เพียงแหล่งจ่ายไฟและเสาอากาศที่ต่อเข้ากับบอร์ด
 
-```text
-Radict XIAO ESP32-C3 seq=0
-Radict XIAO ESP32-C3 seq=1
-Radict XIAO ESP32-C3 seq=2
-```
+## ทดสอบด้วยมือถือ
 
-เลขลำดับเริ่มที่ 0 ตอนบูตและวนกลับเป็น 0 หลัง 4294967295 บอร์ดนับทุกรอบที่พยายามส่งแม้ไม่ได้เปิด Serial Monitor จึงอาจเห็นเลขเริ่มต้นสูงกว่า 0 หรือข้ามบางเลขเมื่อเปิดพอร์ตใหม่
+1. เปิด Bluetooth และอนุญาตสิทธิ์สแกนอุปกรณ์ให้แอป **nRF Connect for Mobile**
+2. เปิดแอป กด **Scan** แล้ว **Connect** กับ **Radict Sensor** หากไม่เห็นชื่อ ให้ค้นหาจาก Service UUID ด้านล่าง
+3. เปิด Service แล้วเลือก Characteristic ตามตาราง กด **Read** เพื่ออ่านค่าล่าสุด หรือเปิด **Notify** เพื่อรับค่าอัตโนมัติ เลือกแสดงผลแบบข้อความ UTF-8
+4. ตรวจว่าเลขเพิ่มขึ้น เช่น `seq=12` → `seq=13` → `seq=14` จากนั้นปิด Notify แล้วลอง Read อีกครั้ง เลขต้องยังเพิ่มต่อ
+5. ตัดการเชื่อมต่อ สแกนใหม่ แล้วเชื่อมต่อและเปิด Notify อีกครั้ง บอร์ดควรปรากฏใหม่และนับต่อจากเดิม
 
-ถ้าไม่พบพอร์ต ให้ลองเปลี่ยนสาย USB หรือกด BOOT ค้างไว้ขณะเสียบสายแล้วปล่อย จากนั้นเลือกพอร์ตและอัปโหลดอีกครั้ง หากบอร์ดยังอยู่ในโหมดดาวน์โหลดหลังอัปโหลด ให้กด RESET หนึ่งครั้ง
+| รายการ | ค่า |
+|---|---|
+| ชื่ออุปกรณ์ | `Radict Sensor` |
+| Service UUID | `ee0adee2-7ab4-4f26-b665-eede2ac74abf` |
+| Characteristic UUID | `530971ee-c6da-4e29-bb89-deb791553b82` |
+| คุณสมบัติ | Read, Notify |
+| ข้อมูล | ข้อความ `seq=<เลขฐานสิบ>` ไม่มีอักขระขึ้นบรรทัดใหม่ ยาวสูงสุด 14 ไบต์ |
 
-## ใช้งานด้วย Arduino CLI
+ตัวนับเริ่มที่ 0 ตอนบูตและวนกลับเป็น 0 หลัง 4294967295 บอร์ดนับต่อแม้ไม่มีมือถือเชื่อมต่อ หากเริ่ม BLE ไม่สำเร็จ บอร์ดจะรอ 5 วินาทีแล้วรีสตาร์ต รุ่นทดสอบนี้เปิดให้อุปกรณ์ใกล้เคียงอ่านเลขได้โดยไม่ต้องจับคู่ หลีกเลี่ยงการส่งข้อมูลส่วนตัวด้วยการตั้งค่านี้
 
-รันจากโฟลเดอร์หลักของโปรเจกต์ ติดตั้งแพ็กเกจบอร์ดครั้งแรกด้วยคำสั่งเหล่านี้
+## ตรวจ build ด้วย Arduino CLI
 
-```sh
-arduino-cli core update-index --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
-arduino-cli core install esp32:esp32@3.3.13 --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
-```
-
-ตรวจ build โดยไม่ต้องต่อบอร์ดได้ด้วยคำสั่งนี้
-
-```sh
-arduino-cli compile --fqbn esp32:esp32:XIAO_ESP32C3 --warnings all --output-dir build RadictSensor
-```
-
-เมื่อต่อบอร์ดแล้ว ตรวจพอร์ตด้วย `arduino-cli board list` แทนที่ `/dev/ttyACM0` ด้วยพอร์ตที่พบ เช่น `COM5` บน Windows
+หลังติดตั้งแพ็กเกจบอร์ดแล้ว รันจากโฟลเดอร์หลักของโปรเจกต์
 
 ```sh
-arduino-cli upload --fqbn esp32:esp32:XIAO_ESP32C3 --port /dev/ttyACM0 --input-dir build RadictSensor
-arduino-cli monitor --port /dev/ttyACM0 --config baudrate=115200
+arduino-cli compile --fqbn esp32:esp32:XIAO_ESP32C3 --warnings all --output-dir build/ble RadictSensor
 ```
-
-## ทดสอบบนคอมพิวเตอร์
-
-[tests/heartbeat.cpp](tests/heartbeat.cpp) จำลอง Serial และเวลาเพื่อทดสอบโค้ดในสเก็ตช์โดยตรง ครอบคลุมข้อความและ CRLF การเขียนล้มเหลว การวนเลขลำดับและเวลา รวมถึงกรณีที่การส่งใช้เวลานานกว่าหนึ่งรอบ
-
-```sh
-mkdir -p build
-g++ -std=c++17 -Wall -Wextra -Werror -pedantic tests/heartbeat.cpp -o build/heartbeat
-./build/heartbeat
-```
-
-โปรแกรมทดสอบจะจบด้วยรหัส 0 เมื่อผ่านทุกกรณี การยืนยันพอร์ต USB และระยะเวลาส่งจริงต้องใช้บอร์ด
