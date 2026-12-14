@@ -40,7 +40,7 @@ struct __attribute__((packed)) Sample {
 struct __attribute__((packed)) Frame {
   uint32_t session, boot, number, firstSample;
   uint64_t startUs;
-  uint8_t count, tickUs, side, version;
+  uint8_t count, tickUs, reserved, version;
   Sample samples[batch];
 };
 
@@ -66,7 +66,6 @@ struct Stream {
 struct Session {
   uint32_t id, frames, samples, incomplete, imuGaps, resets, txErrors;
   uint64_t start, stop, last;
-  char side;
   bool running;
   uint8_t pendingFlags;
 };
@@ -116,7 +115,7 @@ void appendSample(const Report *a, const Report *g) {
   run.last = stamp;
   if (partial.count && stamp - partial.startUs > UINT16_MAX) seal();
   if (!partial.count) {
-    partial = {run.id, bootId, run.frames, run.samples, stamp, 0, 1, uint8_t(run.side), 1, {}};
+    partial = {run.id, bootId, run.frames, run.samples, stamp, 0, 1, 0, 2, {}};
   }
   Sample &s = partial.samples[partial.count++];
   s.offsetUs = stamp - partial.startUs;
@@ -531,17 +530,17 @@ void updateStatus() {
   char s[480];
   const uint64_t now = nowUs();
   snprintf(s, sizeof(s),
-    "boot=%08lX sid=%08lX side=%c state=%s imu=%s addr=%02X ready=%d n=%lu frames=%lu oldest=%lu "
+    "boot=%08lX sid=%08lX state=%s imu=%s addr=%02X ready=%d n=%lu frames=%lu oldest=%lu "
     "partial=%u incomplete=%lu gaps=%lu resets=%lu missing=%lu,%lu hz=%u,%u i2c=%lu malformed=%lu "
     "txerr=%lu rejected=%lu start=%llu stop=%llu free=%lu min=%lu",
-    bootId, run.id, run.side ? run.side : '-', run.running ? "RUN" : (run.id ? "END" : "IDLE"),
+    bootId, run.id, run.running ? "RUN" : (run.id ? "END" : "IDLE"),
     configured ? "ON" : (address ? "INIT" : "ABSENT"), address, ready(now),
     run.samples, run.frames, oldest(), partial.count, run.incomplete, run.imuGaps, run.resets,
     streams[0].lost, streams[1].lost, streams[0].hz, streams[1].hz,
     busErrors, badPackets, run.txErrors, rejected.load(), run.start, run.stop, ESP.getFreeHeap(), ESP.getMinFreeHeap());
   cacheText(statusText, sizeof(statusText), s);
   snprintf(s, sizeof(s),
-    "fw=1.1 proto=1 part=%08lX reports=01,02 q=8,9 units=m/s2,rad/s axes=XYZ,XYZ "
+    "fw=2.0 proto=2 part=%08lX reports=01,02 q=8,9 units=m/s2,rad/s axes=XYZ,XYZ "
     "rangeQ=%lu,%lu target_us=10000 tolerance_us=5000 tick_us=1 capacity=%u",
     product, ranges[0], ranges[1], capacity);
   cacheText(infoText, sizeof(infoText), s);
@@ -626,9 +625,9 @@ bool hex32(const char *text, uint32_t &out) {
   return true;
 }
 
-void beginSession(uint32_t id, char side) {
+void beginSession(uint32_t id) {
   if (run.running) {
-    return answer(id == run.id && side == run.side ? "RUN" : "BUSY");
+    return answer(id == run.id ? "RUN" : "BUSY");
   }
   if (id <= run.id) return answer("OLD_SESSION");
   if (!ready(nowUs())) return answer("NO_IMU");
@@ -640,7 +639,6 @@ void beginSession(uint32_t id, char side) {
   }
   run = {};
   run.id = id;
-  run.side = side;
   run.start = nowUs();
   run.running = true;
   liveCursor = 0;
@@ -675,7 +673,7 @@ void handleRequest(const Request &req) {
     return answer(loadFrame(replay, arg) ? "REPLAY" : "LINK");
   }
   if (arg != bootId) return answer("BOOT");
-  if (s[0] == 'L' || s[0] == 'R') return beginSession(id, s[0]);
+  if (s[0] == 'S') return beginSession(id);
   if (s[0] != 'E') return answer("FORMAT");
   if (id != run.id) return answer("SESSION");
   stopSession();
