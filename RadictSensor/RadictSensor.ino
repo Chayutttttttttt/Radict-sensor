@@ -12,11 +12,8 @@ namespace Gait {
 
 constexpr char serviceUuid[] = "ee0adee2-7ab4-4f26-b665-eede2ac74abf";
 constexpr char uuidPrefix[] = "530971ee-c6da-4e29-bb89-deb791553b";
-constexpr uint8_t intPin = 4, batteryPin = 3;
+constexpr uint8_t intPin = 4;
 constexpr uint32_t periodUs = 10000, toleranceUs = 5000;
-constexpr uint16_t stopMv = 3400;
-constexpr float batteryGain = 2.0f;
-constexpr int batteryOffsetMv = 0;
 constexpr uint16_t capacity = 220;
 constexpr uint8_t batch = 5;
 constexpr uint8_t accel = 1, gyro = 2;
@@ -72,7 +69,6 @@ struct Session {
   char side;
   bool running;
   uint8_t pendingFlags;
-  const char *reason;
 };
 
 Frame history[capacity], partial;
@@ -80,9 +76,6 @@ Session run = {};
 Stream streams[2];
 uint32_t bootId;
 uint64_t deviceId;
-uint16_t batteryMv;
-bool lowBattery;
-uint8_t lowCount;
 int16_t latest[6];
 uint64_t latestTime;
 uint32_t product, ranges[2], busErrors, badPackets;
@@ -200,7 +193,7 @@ void acceptReport(const uint8_t *p, uint64_t stamp, bool estimated) {
   ++s.received;
 }
 
-void stopSession(const char *reason) {
+void stopSession() {
   if (!run.running) return;
   matchReports(nowUs(), true);
   seal();
@@ -208,28 +201,10 @@ void stopSession(const char *reason) {
   run.stop = nowUs();
   const uint64_t previous = run.last ? run.last : run.start;
   if (run.stop > previous + periodUs + toleranceUs) ++run.imuGaps;
-  run.reason = reason;
 }
 
 bool ready(uint64_t now) {
   return configured && latestTime && now < latestTime + 150000;
-}
-
-void readBattery() {
-  uint32_t mv = 0;
-  for (int i = 0; i < 16; ++i) mv += analogReadMilliVolts(batteryPin);
-  const int value = lroundf(mv * batteryGain / 16.0f) + batteryOffsetMv;
-  batteryMv = value >= 2000 && value <= 4500 ? value : 0;
-  if (batteryMv && batteryMv < stopMv) {
-    if (lowCount < 3) ++lowCount;
-    if (lowCount == 3) {
-      lowBattery = true;
-      stopSession("LOW");
-    }
-  } else {
-    lowCount = 0;
-    if (batteryMv >= stopMv + 150) lowBattery = false;
-  }
 }
 
 volatile uint64_t intTime;
@@ -441,7 +416,7 @@ void serviceImu() {
   if (partial.count && now > partial.startUs + 60000) seal();
 }
 
-enum Attribute { Heartbeat, Identity, Control, Status, Sync, Raw, Replay, Battery, Info, Preview, Result, Total };
+enum Attribute { Heartbeat, Identity, Control, Status, Sync, Raw, Replay, Info, Preview, Result, Total };
 BLECharacteristic *attr[Total];
 std::atomic<int> connection{-1};
 std::atomic<uint32_t> generation{0}, subscriptions{0}, rejected{0};
@@ -559,14 +534,14 @@ void updateStatus() {
     "boot=%08lX sid=%08lX side=%c state=%s imu=%s addr=%02X ready=%d n=%lu frames=%lu oldest=%lu "
     "partial=%u incomplete=%lu gaps=%lu resets=%lu missing=%lu,%lu hz=%u,%u i2c=%lu malformed=%lu "
     "txerr=%lu rejected=%lu start=%llu stop=%llu free=%lu min=%lu",
-    bootId, run.id, run.side ? run.side : '-', run.running ? "RUN" : (run.reason ? run.reason : "IDLE"),
-    configured ? "ON" : (address ? "INIT" : "ABSENT"), address, ready(now) && !lowBattery,
+    bootId, run.id, run.side ? run.side : '-', run.running ? "RUN" : (run.id ? "END" : "IDLE"),
+    configured ? "ON" : (address ? "INIT" : "ABSENT"), address, ready(now),
     run.samples, run.frames, oldest(), partial.count, run.incomplete, run.imuGaps, run.resets,
     streams[0].lost, streams[1].lost, streams[0].hz, streams[1].hz,
     busErrors, badPackets, run.txErrors, rejected.load(), run.start, run.stop, ESP.getFreeHeap(), ESP.getMinFreeHeap());
   cacheText(statusText, sizeof(statusText), s);
   snprintf(s, sizeof(s),
-    "fw=1.0 proto=1 part=%08lX reports=01,02 q=8,9 units=m/s2,rad/s axes=XYZ,XYZ "
+    "fw=1.1 proto=1 part=%08lX reports=01,02 q=8,9 units=m/s2,rad/s axes=XYZ,XYZ "
     "rangeQ=%lu,%lu target_us=10000 tolerance_us=5000 tick_us=1 capacity=%u",
     product, ranges[0], ranges[1], capacity);
   cacheText(infoText, sizeof(infoText), s);
@@ -581,14 +556,6 @@ void updateStatus() {
 void answer(const char *message) {
   updateStatus();
   publish(Result, message);
-}
-
-void checkPower() {
-  readBattery();
-  char text[21];
-  if (batteryMv) snprintf(text, sizeof(text), "%umV %s", batteryMv, lowBattery ? "LOW UNCAL" : "UNCAL");
-  else strcpy(text, "UNKNOWN UNCAL");
-  publish(Battery, text);
 }
 
 bool loadFrame(Transfer &tx, uint32_t number) {
@@ -664,7 +631,6 @@ void beginSession(uint32_t id, char side) {
     return answer(id == run.id && side == run.side ? "RUN" : "BUSY");
   }
   if (id <= run.id) return answer("OLD_SESSION");
-  if (lowBattery) return answer("LOW");
   if (!ready(nowUs())) return answer("NO_IMU");
   if (live.total || replay.total || (liveEnabled && liveCursor < run.frames)) return answer("DRAINING");
   for (int i = 0; i < 2; ++i) {
@@ -712,8 +678,8 @@ void handleRequest(const Request &req) {
   if (s[0] == 'L' || s[0] == 'R') return beginSession(id, s[0]);
   if (s[0] != 'E') return answer("FORMAT");
   if (id != run.id) return answer("SESSION");
-  stopSession("END");
-  answer(run.reason);
+  stopSession();
+  answer("END");
 }
 
 void serviceLink() {
@@ -757,14 +723,17 @@ bool startBluetooth() {
   const uint32_t privateRead = read | BLECharacteristic::PROPERTY_READ_ENC;
   const uint32_t write = BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_ENC;
   const uint32_t notify = BLECharacteristic::PROPERTY_NOTIFY;
-  const uint32_t properties[Total] = {
+  constexpr uint8_t suffix[] = {0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x8a, 0x8b, 0x8c};
+  const uint32_t properties[] = {
     read | notify, privateRead, write, privateRead, write | notify, notify, notify,
-    read | notify, privateRead, privateRead, privateRead | notify
+    privateRead, privateRead, privateRead | notify
   };
+  static_assert(sizeof(suffix) / sizeof(suffix[0]) == Total);
+  static_assert(sizeof(properties) / sizeof(properties[0]) == Total);
   static AttributeEvents callbacks;
   for (int i = 0; i < Total; ++i) {
     char uuid[37];
-    snprintf(uuid, sizeof(uuid), "%s%02x", uuidPrefix, 0x82 + i);
+    snprintf(uuid, sizeof(uuid), "%s%02x", uuidPrefix, suffix[i]);
     attr[i] = service->createCharacteristic(uuid, properties[i]);
     if (!attr[i]) return false;
     attr[i]->setCallbacks(&callbacks);
@@ -774,7 +743,6 @@ bool startBluetooth() {
   attr[Identity]->setValue(id);
   attr[Heartbeat]->setValue("seq=0");
   attr[Result]->setValue("IDLE");
-  checkPower();
   updateStatus();
   attr[Status]->setValue(statusText);
   attr[Info]->setValue(infoText);
@@ -793,8 +761,6 @@ void begin() {
   commands = xQueueCreate(8, sizeof(Request));
   pinMode(intPin, INPUT_PULLUP);
   attachInterrupt(digitalPinToInterrupt(intPin), dataReady, FALLING);
-  analogReadResolution(12);
-  analogSetPinAttenuation(batteryPin, ADC_11db);
   if (!commands || !Wire.begin(6, 7, 400000) || !startBluetooth()) {
     delay(5000);
     ESP.restart();
@@ -820,7 +786,6 @@ void tick() {
     char text[20];
     snprintf(text, sizeof(text), "seq=%lu", ++heartbeatSeq);
     publish(Heartbeat, text);
-    checkPower();
     updateStatus();
   }
   delay(1);
