@@ -1,5 +1,5 @@
 #include <Arduino.h>
-#include <Wire.h>
+#include <SPI.h>
 #include <Preferences.h>
 #include <BLEDevice.h>
 #include <BLEServer.h>
@@ -12,7 +12,10 @@ namespace Gait {
 
 constexpr char serviceUuid[] = "ee0adee2-7ab4-4f26-b665-eede2ac74abf";
 constexpr char uuidPrefix[] = "530971ee-c6da-4e29-bb89-deb791553b";
-constexpr uint8_t intPin = 4;
+constexpr uint8_t resetPin = D1, intPin = D2, csPin = D3, wakePin = D4;
+constexpr uint32_t spiHz = 2000000;
+static_assert(SCK == D8 && MISO == D9 && MOSI == D10);
+static_assert(D1 == 3 && D2 == 4 && D3 == 5 && D4 == 6 && D8 == 8 && D9 == 9 && D10 == 10);
 constexpr uint32_t periodUs = 10000, toleranceUs = 5000;
 constexpr uint16_t capacity = 220;
 constexpr uint8_t batch = 5;
@@ -78,7 +81,6 @@ uint64_t deviceId;
 int16_t latest[6];
 uint64_t latestTime;
 uint32_t product, ranges[2], busErrors, badPackets;
-uint8_t address;
 bool configured;
 uint64_t configuredAt;
 uint32_t reportBaseline[2];
@@ -206,6 +208,7 @@ bool ready(uint64_t now) {
   return configured && latestTime && now < latestTime + 150000;
 }
 
+TaskHandle_t imuTask;
 volatile uint64_t intTime;
 portMUX_TYPE intLock = portMUX_INITIALIZER_UNLOCKED;
 
@@ -213,49 +216,49 @@ void IRAM_ATTR dataReady() {
   portENTER_CRITICAL_ISR(&intLock);
   intTime = esp_timer_get_time();
   portEXIT_CRITICAL_ISR(&intLock);
+  BaseType_t wake = pdFALSE;
+  vTaskNotifyGiveFromISR(imuTask, &wake);
+  if (wake) portYIELD_FROM_ISR();
 }
 
-uint8_t channelSeq[3];
-uint8_t packet[1024];
-uint64_t packetTime, retryAt, nextProbe;
+alignas(4) uint8_t packet[1024];
+uint8_t control[21], controlSeq;
+uint64_t packetTime, retryAt;
 bool timeEstimated;
 uint8_t failures;
 
-bool writePacket(uint8_t channel, const uint8_t *data, uint8_t n) {
-  uint8_t header[] = {uint8_t(n + 4), 0, channel, channelSeq[channel]++};
-  Wire.beginTransmission(address);
-  Wire.write(header, 4);
-  Wire.write(data, n);
-  if (!Wire.endTransmission()) return true;
-  ++busErrors;
-  return false;
-}
-
-int readPacket() {
+uint64_t takeEdge() {
   portENTER_CRITICAL(&intLock);
   const uint64_t edge = intTime;
   intTime = 0;
   portEXIT_CRITICAL(&intLock);
+  return edge;
+}
+
+int exchangePacket() {
+  const uint64_t edge = takeEdge();
   const uint64_t start = nowUs();
   timeEstimated = !edge || start - edge > 30000;
   packetTime = timeEstimated ? start : edge;
-  if (Wire.requestFrom(address, size_t(4)) != 4) return -1;
-  uint8_t header[4];
-  if (Wire.readBytes(header, 4) != 4) return -1;
-  const uint16_t length = get16(header) & 0x7fff;
-  if (!length) return 0;
-  if (length < 4 || length > sizeof(packet)) return -1;
-  size_t offset = 0;
-  while (offset < length) {
-    const size_t skip = offset ? 4 : 0;
-    const size_t chunk = min(size_t(128), length - offset + skip);
-    if (Wire.requestFrom(address, chunk) != chunk) return -1;
-    for (size_t i = 0; i < skip; ++i) Wire.read();
-    if (Wire.readBytes(packet + offset, chunk - skip) != chunk - skip) return -1;
-    offset += chunk - skip;
-  }
-  if ((get16(packet) & 0x7fff) != length || packet[2] != header[2] || packet[3] != header[3]) return -1;
-  return length;
+
+  const uint16_t outgoing = control[0];
+  if (outgoing) memcpy(packet, control, outgoing);
+  else memset(packet, 0, 4);
+  SPI.beginTransaction(SPISettings(spiHz, MSBFIRST, SPI_MODE3));
+  digitalWrite(csPin, LOW);
+  delayMicroseconds(1);
+  if (outgoing) digitalWrite(wakePin, HIGH);
+  SPI.transfer(packet, 4);
+  const uint16_t incoming = get16(packet);
+  const bool valid = !incoming || (incoming >= 4 && incoming <= sizeof(packet));
+  const uint16_t sent = outgoing ? outgoing : 4;
+  const uint16_t length = valid && incoming > sent ? incoming : sent;
+  if (length > sent) memset(packet + sent, 0, length - sent);
+  if (length > 4) SPI.transfer(packet + 4, length - 4);
+  digitalWrite(csPin, HIGH);
+  SPI.endTransaction();
+  control[0] = 0;
+  return valid ? int(incoming) : -1;
 }
 
 void parseReports(const uint8_t *p, size_t length, uint64_t irq, bool estimated) {
@@ -283,10 +286,12 @@ void parseReports(const uint8_t *p, size_t length, uint64_t irq, bool estimated)
   }
 }
 
-enum Phase { Search, Booting, Identify, AccRange, GyroRange, Streaming };
+enum Phase { Search, Resetting, Booting, Identify, AccRange, GyroRange, StartAccel, StartGyro, Streaming };
 Phase phase = Search;
 
 void offline() {
+  digitalWrite(wakePin, HIGH);
+  control[0] = 0;
   if (configured) {
     matchReports(nowUs(), true);
     seal();
@@ -307,35 +312,52 @@ void offline() {
   retryAt = nowUs() + 1000000;
 }
 
-bool enableReport(uint8_t id) {
-  uint8_t cmd[17] = {0xfd, id};
-  memcpy(cmd + 5, &periodUs, 4);
-  return writePacket(2, cmd, sizeof(cmd));
+void queueControl(Phase next, const uint8_t *payload, size_t size) {
+  if (control[0] || size > sizeof(control) - 4) {
+    ++busErrors;
+    return offline();
+  }
+  control[0] = size + 4;
+  control[1] = 0;
+  control[2] = 2;
+  control[3] = controlSeq++;
+  memcpy(control + 4, payload, size);
+  phase = next;
+  retryAt = nowUs() + 50000;
+  digitalWrite(wakePin, LOW);
 }
 
-void setupReports() {
-  if (!enableReport(accel) || !enableReport(gyro)) {
-    offline();
-    return;
-  }
-  configuredAt = nowUs();
-  configured = true;
-  phase = Streaming;
+void enableReport(uint8_t id) {
+  uint8_t cmd[17] = {0xfd, id};
+  memcpy(cmd + 5, &periodUs, 4);
+  queueControl(id == accel ? StartAccel : StartGyro, cmd, sizeof(cmd));
 }
 
 void readRange(bool isGyro) {
-  phase = isGyro ? GyroRange : AccRange;
   uint8_t cmd[] = {0xf4, 0, 0, 0, uint8_t(isGyro ? 6 : 2), 0xe3, 2, 0};
-  writePacket(2, cmd, sizeof(cmd));
-  retryAt = nowUs() + 150000;
+  queueControl(isGyro ? GyroRange : AccRange, cmd, sizeof(cmd));
+}
+
+void controlSent() {
+  if (phase == StartAccel) {
+    enableReport(gyro);
+  } else if (phase == StartGyro) {
+    configuredAt = nowUs();
+    configured = true;
+    phase = Streaming;
+  } else {
+    retryAt = nowUs() + (phase == Identify ? 500000 : 150000);
+  }
 }
 
 void handlePacket(int length) {
   if (length <= 4) return;
   const uint8_t channel = packet[2];
   const uint8_t *p = packet + 4;
-  if (channel == 1 && p[0] == 1 && phase == Streaming) {
-    offline();
+  if (channel == 1 && p[0] == 1) {
+    if (phase != Booting) return offline();
+    const uint8_t request[] = {0xf9, 0};
+    queueControl(Identify, request, sizeof(request));
   } else if (channel == 2 && phase == Identify && p[0] == 0xf8 && length >= 20) {
     product = get32(p + 4);
     if (product) readRange(false);
@@ -349,7 +371,7 @@ void handlePacket(int length) {
       ranges[isGyro] = get32(p + 4 + 4 * (1 - offset));
     }
     if (ranges[isGyro] || (p[1] & 15)) {
-      if (isGyro) setupReports();
+      if (isGyro) enableReport(accel);
       else readRange(true);
     }
   } else if (configured && (channel == 3 || channel == 4)) {
@@ -361,55 +383,47 @@ void serviceImu() {
   const uint64_t now = nowUs();
   if (phase == Search) {
     if (now < retryAt) return;
-    retryAt = now + 1500000;
-    address = 0;
-    for (uint8_t candidate : {0x4a, 0x4b}) {
-      Wire.beginTransmission(candidate);
-      if (Wire.endTransmission() == 0) {
-        address = candidate;
-        break;
-      }
-    }
-    if (!address) return;
-    memset(channelSeq, 0, sizeof(channelSeq));
-    product = ranges[0] = ranges[1] = 0;
-    failures = 0;
-    const uint8_t reset = 1;
-    if (!writePacket(1, &reset, 1)) return;
-    phase = Booting;
-    retryAt = now + 300000;
+    digitalWrite(csPin, HIGH);
+    digitalWrite(wakePin, HIGH);
+    digitalWrite(resetPin, LOW);
+    phase = Resetting;
+    retryAt = now + 10000;
     return;
   }
-  if (phase == Booting && now >= retryAt) {
-    const uint8_t request[] = {0xf9, 0};
-    if (!writePacket(2, request, sizeof(request))) return offline();
-    phase = Identify;
-    retryAt = now + 500000;
-  } else if (phase == Identify && now >= retryAt) {
-    return offline();
-  } else if (phase == AccRange && now >= retryAt) {
-    readRange(true);
-  } else if (phase == GyroRange && now >= retryAt) {
-    setupReports();
+  if (phase == Resetting) {
+    if (now < retryAt) return;
+    controlSeq = failures = 0;
+    product = ranges[0] = ranges[1] = 0;
+    takeEdge();
+    digitalWrite(resetPin, HIGH);
+    phase = Booting;
+    retryAt = now + 2000000;
+    return;
   }
-  if (phase == Search) return;
+  if (!configured && now >= retryAt) {
+    if (!control[0] && phase == AccRange) readRange(true);
+    else if (!control[0] && phase == GyroRange) enableReport(accel);
+    else {
+      ++busErrors;
+      return offline();
+    }
+  }
   if (configured && now > configuredAt + 1000000 &&
       (now > streams[0].lastTime + 500000 || now > streams[1].lastTime + 500000)) {
     return offline();
   }
-  for (int i = 0; i < 6; ++i) {
-    if (digitalRead(intPin) != LOW && (i || now < nextProbe)) break;
-    nextProbe = now + (configured ? 12000 : 20000);
-    const int n = readPacket();
+  for (int i = 0; i < 6 && digitalRead(intPin) == LOW; ++i) {
+    const bool sending = control[0] != 0;
+    const int n = exchangePacket();
     if (n < 0) {
       ++busErrors;
-      if (++failures >= 5 && phase != Booting) offline();
+      if (sending || ++failures >= 5) return offline();
       break;
     }
     failures = 0;
-    if (!n) break;
-    handlePacket(n);
-    if (phase == Search) return;
+    if (sending) controlSent();
+    if (n) handlePacket(n);
+    if (phase == Search || !n) break;
   }
   matchReports(nowUs());
   if (partial.count && now > partial.startUs + 60000) seal();
@@ -530,17 +544,17 @@ void updateStatus() {
   char s[480];
   const uint64_t now = nowUs();
   snprintf(s, sizeof(s),
-    "boot=%08lX sid=%08lX state=%s imu=%s addr=%02X ready=%d n=%lu frames=%lu oldest=%lu "
-    "partial=%u incomplete=%lu gaps=%lu resets=%lu missing=%lu,%lu hz=%u,%u i2c=%lu malformed=%lu "
-    "txerr=%lu rejected=%lu start=%llu stop=%llu free=%lu min=%lu",
+    "boot=%08lX sid=%08lX state=%s imu=%s bus=SPI ready=%d n=%lu frames=%lu oldest=%lu "
+    "partial=%u incomplete=%lu gaps=%lu resets=%lu missing=%lu,%lu hz=%u,%u spi=%lu malformed=%lu "
+    "txerr=%lu rejected=%lu start=%llu stop=%llu next=%lu free=%lu min=%lu",
     bootId, run.id, run.running ? "RUN" : (run.id ? "END" : "IDLE"),
-    configured ? "ON" : (address ? "INIT" : "ABSENT"), address, ready(now),
+    configured ? "ON" : (phase == Search ? "ABSENT" : "INIT"), ready(now),
     run.samples, run.frames, oldest(), partial.count, run.incomplete, run.imuGaps, run.resets,
     streams[0].lost, streams[1].lost, streams[0].hz, streams[1].hz,
-    busErrors, badPackets, run.txErrors, rejected.load(), run.start, run.stop, ESP.getFreeHeap(), ESP.getMinFreeHeap());
+    busErrors, badPackets, run.txErrors, rejected.load(), run.start, run.stop, liveCursor, ESP.getFreeHeap(), ESP.getMinFreeHeap());
   cacheText(statusText, sizeof(statusText), s);
   snprintf(s, sizeof(s),
-    "fw=2.0 proto=2 part=%08lX reports=01,02 q=8,9 units=m/s2,rad/s axes=XYZ,XYZ "
+    "fw=2.1 proto=2 part=%08lX reports=01,02 q=8,9 units=m/s2,rad/s axes=XYZ,XYZ "
     "rangeQ=%lu,%lu target_us=10000 tolerance_us=5000 tick_us=1 capacity=%u",
     product, ranges[0], ranges[1], capacity);
   cacheText(infoText, sizeof(infoText), s);
@@ -571,13 +585,13 @@ bool loadFrame(Transfer &tx, uint32_t number) {
   return true;
 }
 
-void sendPart(Transfer &tx, Attribute id) {
-  if (!tx.total) return;
+bool sendPart(Transfer &tx, Attribute id) {
+  if (!tx.total) return false;
   if (nowUs() > tx.deadline || !subscribed(id)) {
     ++run.txErrors;
     tx.total = 0;
     if (id == Replay) answer("REPLAY_TIMEOUT");
-    return;
+    return false;
   }
   uint8_t fragment[6 + sizeof(Frame)];
   memcpy(fragment, &tx.data.number, 4);
@@ -589,7 +603,9 @@ void sendPart(Transfer &tx, Attribute id) {
   if (notifyBytes(id, fragment, size + 6) && ++tx.index == tx.total) {
     tx.total = 0;
     if (id == Replay) answer("REPLAY_SENT");
+    return true;
   }
+  return false;
 }
 
 void sendFrames() {
@@ -597,16 +613,15 @@ void sendFrames() {
     live.total = 0;
     liveEnabled = false;
   } else {
-    if (!liveEnabled) {
-      liveCursor = run.frames;
-      liveEnabled = true;
+    liveEnabled = true;
+    if (!live.total) {
+      if (liveCursor < oldest()) {
+        run.txErrors += oldest() - liveCursor;
+        liveCursor = oldest();
+      }
+      if (liveCursor < run.frames) loadFrame(live, liveCursor);
     }
-    if (liveCursor < oldest()) {
-      run.txErrors += oldest() - liveCursor;
-      liveCursor = oldest();
-    }
-    if (!live.total && liveCursor < run.frames && loadFrame(live, liveCursor)) ++liveCursor;
-    sendPart(live, Raw);
+    if (sendPart(live, Raw)) ++liveCursor;
   }
   sendPart(replay, Replay);
 }
@@ -757,13 +772,20 @@ bool startBluetooth() {
 
 void begin() {
   commands = xQueueCreate(8, sizeof(Request));
+  imuTask = xTaskGetCurrentTaskHandle();
+  pinMode(csPin, OUTPUT);
+  digitalWrite(csPin, HIGH);
+  pinMode(wakePin, OUTPUT);
+  digitalWrite(wakePin, HIGH);
+  pinMode(resetPin, OUTPUT);
+  digitalWrite(resetPin, LOW);
   pinMode(intPin, INPUT_PULLUP);
   attachInterrupt(digitalPinToInterrupt(intPin), dataReady, FALLING);
-  if (!commands || !Wire.begin(6, 7, 400000) || !startBluetooth()) {
+  if (!commands || !SPI.begin(SCK, MISO, MOSI, -1) || !startBluetooth()) {
     delay(5000);
     ESP.restart();
   }
-  Wire.setTimeOut(15);
+  SPI.setDataMode(SPI_MODE3);
 }
 
 void tick() {
@@ -786,7 +808,7 @@ void tick() {
     publish(Heartbeat, text);
     updateStatus();
   }
-  delay(1);
+  ulTaskNotifyTake(pdTRUE, 1);
 }
 }
 
