@@ -165,10 +165,24 @@ void skipExtraAccel(Stream &a) {
   pop(a);
 }
 
-// A BNO086 can deliver 125 accel and 100 gyro reports/s for identical
-// requests. Match each gyro to a distinct real measurement. Look ahead one
-// gyro so a closer acceleration is not taken when it is the next one's only
-// candidate. Never interpolate, reuse a measurement or bridge an outage.
+// The queues are sorted and bounded to eight entries. Matching the earliest
+// feasible pair first counts how many remaining gyro ticks can be served.
+uint8_t remainingPairs(const Stream &a, const Stream &g, uint8_t ai) {
+  uint8_t count = 0;
+  for (uint8_t gi = 1; gi < g.size && ai < a.size; ++gi) {
+    const uint64_t tick = g.pending[gi].stamp;
+    while (ai < a.size && a.pending[ai].stamp + maxSkewUs < tick) ++ai;
+    if (ai < a.size && a.pending[ai].stamp <= tick + maxSkewUs) {
+      ++ai;
+      ++count;
+    }
+  }
+  return count;
+}
+
+// The BNO086 may deliver 125 accel and 100 gyro reports/s for identical
+// requests. Choose a nearby real measurement without starving later ticks.
+// No interpolation, reuse or waiting beyond the bounded lookahead.
 void matchGyroTicks(uint64_t now, bool drain) {
   Stream &a = streams[0], &g = streams[1];
   while (a.size || g.size) {
@@ -186,14 +200,17 @@ void matchGyroTicks(uint64_t now, bool drain) {
       }
       continue;
     }
-    if (!a.size || a.pending[0].stamp > tick + maxSkewUs) {
+    // A paired wire timestamp is the accel stamp. Never advance it past
+    // another queued gyro, which might need its own standalone row.
+    if (!a.size || a.pending[0].stamp > tick + maxSkewUs ||
+        (g.size > 1 && a.pending[0].stamp >= g.pending[1].stamp)) {
       appendSample(nullptr, g.pending);
       pop(g);
       continue;
     }
     while (a.size > 1 && skew(a.pending[1].stamp, tick) < skew(a.pending[0].stamp, tick)) {
-      if (g.size > 1 && skew(a.pending[1].stamp, g.pending[1].stamp) <= maxSkewUs &&
-          (a.size < 3 || a.pending[2].stamp > g.pending[1].stamp + maxSkewUs)) break;
+      if (g.size > 1 && (a.pending[1].stamp >= g.pending[1].stamp ||
+          remainingPairs(a, g, 2) < remainingPairs(a, g, 1))) break;
       skipExtraAccel(a);
     }
     appendSample(a.pending, g.pending);
