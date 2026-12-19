@@ -180,6 +180,17 @@ uint8_t remainingPairs(const Stream &a, const Stream &g, uint8_t ai) {
   return count;
 }
 
+// A pair uses the accel stamp on the wire. If it crosses a following
+// gyro tick, that tick must also have a later accel, otherwise its
+// standalone timestamp would go backwards. Check the entire overlap.
+bool orderedPair(const Stream &a, const Stream &g, uint8_t ai) {
+  for (uint8_t gi = 1; gi < g.size && a.pending[ai].stamp >= g.pending[gi].stamp; ++gi) {
+    ++ai;
+    if (ai >= a.size || a.pending[ai].stamp > g.pending[gi].stamp + maxSkewUs) return false;
+  }
+  return true;
+}
+
 // The BNO086 may deliver 125 accel and 100 gyro reports/s for identical
 // requests. Choose a nearby real measurement without starving later ticks.
 // No interpolation, reuse or waiting beyond the bounded lookahead.
@@ -200,17 +211,13 @@ void matchGyroTicks(uint64_t now, bool drain) {
       }
       continue;
     }
-    // A paired wire timestamp is the accel stamp. Never advance it past
-    // another queued gyro, which might need its own standalone row.
-    if (!a.size || a.pending[0].stamp > tick + maxSkewUs ||
-        (g.size > 1 && a.pending[0].stamp >= g.pending[1].stamp)) {
+    if (!a.size || a.pending[0].stamp > tick + maxSkewUs || !orderedPair(a, g, 0)) {
       appendSample(nullptr, g.pending);
       pop(g);
       continue;
     }
     while (a.size > 1 && skew(a.pending[1].stamp, tick) < skew(a.pending[0].stamp, tick)) {
-      if (g.size > 1 && (a.pending[1].stamp >= g.pending[1].stamp ||
-          remainingPairs(a, g, 2) < remainingPairs(a, g, 1))) break;
+      if (!orderedPair(a, g, 1) || remainingPairs(a, g, 2) < remainingPairs(a, g, 1)) break;
       skipExtraAccel(a);
     }
     appendSample(a.pending, g.pending);
