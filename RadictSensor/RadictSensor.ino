@@ -17,6 +17,9 @@ constexpr uint32_t spiHz = 2000000;
 static_assert(SCK == D8 && MISO == D9 && MOSI == D10);
 static_assert(D1 == 3 && D2 == 4 && D3 == 5 && D4 == 6 && D8 == 8 && D9 == 9 && D10 == 10);
 constexpr uint32_t periodUs = 10000, toleranceUs = 5000;
+// G sessions follow the 100 Hz gyro. Allow one nominal 125 Hz accel period
+// of skew, independently of the 15 ms interruption threshold.
+constexpr uint32_t maxSkewUs = 8000, lookaheadUs = 25000;
 constexpr uint16_t capacity = 220;
 constexpr uint8_t batch = 5;
 constexpr uint8_t accel = 1, gyro = 2;
@@ -68,8 +71,9 @@ struct Stream {
 
 struct Session {
   uint32_t id, frames, samples, incomplete, imuGaps, resets, txErrors;
-  uint64_t start, stop, last;
-  bool running;
+  uint64_t start, stop, last, lastTick;
+  uint32_t surplus;
+  bool running, gyroClock;
   uint8_t pendingFlags;
 };
 
@@ -109,12 +113,16 @@ void appendSample(const Report *a, const Report *g) {
     ++run.imuGaps;
     return;
   }
-  const uint64_t previous = run.last ? run.last : run.start;
-  if (stamp > previous + periodUs + toleranceUs) {
+  // Protocol 2 still carries the original acceleration timestamp and signed
+  // gyro offset. Only the cadence check follows the gyro clock.
+  const uint64_t tick = run.gyroClock && g ? g->stamp : stamp;
+  const uint64_t previous = run.lastTick ? run.lastTick : run.start;
+  if (tick > previous + periodUs + toleranceUs) {
     run.pendingFlags |= timeGap;
     ++run.imuGaps;
   }
   run.last = stamp;
+  run.lastTick = tick;
   if (partial.count && stamp - partial.startUs > UINT16_MAX) seal();
   if (!partial.count) {
     partial = {run.id, bootId, run.frames, run.samples, stamp, 0, 1, 0, 2, {}};
@@ -146,7 +154,56 @@ void pop(Stream &s) {
   memmove(s.pending, s.pending + 1, s.size * sizeof(Report));
 }
 
+uint64_t skew(uint64_t a, uint64_t b) {
+  return a > b ? a - b : b - a;
+}
+
+void skipExtraAccel(Stream &a) {
+  // A skipped report may itself be the first after a real sequence loss.
+  run.pendingFlags |= a.pending[0].flags & accLoss;
+  ++run.surplus;
+  pop(a);
+}
+
+// A BNO086 can deliver 125 accel and 100 gyro reports/s for identical
+// requests. Match each gyro to a distinct real measurement. Look ahead one
+// gyro so a closer acceleration is not taken when it is the next one's only
+// candidate. Never interpolate, reuse a measurement or bridge an outage.
+void matchGyroTicks(uint64_t now, bool drain) {
+  Stream &a = streams[0], &g = streams[1];
+  while (a.size || g.size) {
+    const uint64_t tick = g.size ? g.pending[0].stamp : a.pending[0].stamp;
+    if (!drain && a.size < 8 && g.size < 8 && now < tick + lookaheadUs) break;
+    if (!g.size || (a.size && a.pending[0].stamp + maxSkewUs < tick)) {
+      const uint64_t last = run.lastTick ? run.lastTick : run.start;
+      // Preserve standalone readings during an actual gyro outage.
+      if (a.pending[0].stamp >= last + periodUs &&
+          (!g.size || tick > last + periodUs + toleranceUs)) {
+        appendSample(a.pending, nullptr);
+        pop(a);
+      } else {
+        skipExtraAccel(a);
+      }
+      continue;
+    }
+    if (!a.size || a.pending[0].stamp > tick + maxSkewUs) {
+      appendSample(nullptr, g.pending);
+      pop(g);
+      continue;
+    }
+    while (a.size > 1 && skew(a.pending[1].stamp, tick) < skew(a.pending[0].stamp, tick)) {
+      if (g.size > 1 && skew(a.pending[1].stamp, g.pending[1].stamp) <= maxSkewUs &&
+          (a.size < 3 || a.pending[2].stamp > g.pending[1].stamp + maxSkewUs)) break;
+      skipExtraAccel(a);
+    }
+    appendSample(a.pending, g.pending);
+    pop(a);
+    pop(g);
+  }
+}
+
 void matchReports(uint64_t now, bool drain = false) {
+  if (run.running && run.gyroClock) return matchGyroTicks(now, drain);
   Stream &a = streams[0], &g = streams[1];
   while (a.size || g.size) {
     const Report *ar = a.size ? a.pending : nullptr;
@@ -165,6 +222,8 @@ void matchReports(uint64_t now, bool drain = false) {
 }
 
 void acceptReport(const uint8_t *p, uint64_t stamp, bool estimated) {
+  // SH-2 can deliver a buffered pre-start report just after the start command.
+  if (run.running && run.gyroClock && stamp < run.start) return;
   const int index = p[0] - 1;
   Stream &s = streams[index];
   if (s.lastTime && (stamp <= s.lastTime || (p[1] == s.lastSeq && stamp - s.lastTime < 1000000))) {
@@ -200,7 +259,7 @@ void stopSession() {
   seal();
   run.running = false;
   run.stop = nowUs();
-  const uint64_t previous = run.last ? run.last : run.start;
+  const uint64_t previous = run.lastTick ? run.lastTick : run.start;
   if (run.stop > previous + periodUs + toleranceUs) ++run.imuGaps;
 }
 
@@ -426,7 +485,7 @@ void serviceImu() {
     if (phase == Search || !n) break;
   }
   matchReports(nowUs());
-  if (partial.count && now > partial.startUs + 60000) seal();
+  if (partial.count && now > partial.startUs + 60000 + (run.gyroClock ? lookaheadUs : 0)) seal();
 }
 
 enum Attribute { Heartbeat, Identity, Control, Status, Sync, Raw, Replay, Info, Preview, Result, Total };
@@ -546,17 +605,18 @@ void updateStatus() {
   snprintf(s, sizeof(s),
     "boot=%08lX sid=%08lX state=%s imu=%s bus=SPI ready=%d n=%lu frames=%lu oldest=%lu "
     "partial=%u incomplete=%lu gaps=%lu resets=%lu missing=%lu,%lu hz=%u,%u spi=%lu malformed=%lu "
-    "txerr=%lu rejected=%lu start=%llu stop=%llu next=%lu free=%lu min=%lu",
+    "txerr=%lu rejected=%lu start=%llu stop=%llu next=%lu free=%lu min=%lu clock=%s extra_acc=%lu",
     bootId, run.id, run.running ? "RUN" : (run.id ? "END" : "IDLE"),
     configured ? "ON" : (phase == Search ? "ABSENT" : "INIT"), ready(now),
     run.samples, run.frames, oldest(), partial.count, run.incomplete, run.imuGaps, run.resets,
     streams[0].lost, streams[1].lost, streams[0].hz, streams[1].hz,
-    busErrors, badPackets, run.txErrors, rejected.load(), run.start, run.stop, liveCursor, ESP.getFreeHeap(), ESP.getMinFreeHeap());
+    busErrors, badPackets, run.txErrors, rejected.load(), run.start, run.stop, liveCursor, ESP.getFreeHeap(), ESP.getMinFreeHeap(),
+    run.gyroClock ? "gyro" : "raw", run.surplus);
   cacheText(statusText, sizeof(statusText), s);
   snprintf(s, sizeof(s),
-    "fw=2.1 proto=2 part=%08lX reports=01,02 q=8,9 units=m/s2,rad/s axes=XYZ,XYZ "
-    "rangeQ=%lu,%lu target_us=10000 tolerance_us=5000 tick_us=1 capacity=%u",
-    product, ranges[0], ranges[1], capacity);
+    "fw=2.2 proto=2 part=%08lX reports=01,02 q=8,9 units=m/s2,rad/s axes=XYZ,XYZ "
+    "rangeQ=%lu,%lu target_us=10000 tolerance_us=5000 tick_us=1 capacity=%u gyro_sync_us=%lu",
+    product, ranges[0], ranges[1], capacity, maxSkewUs);
   cacheText(infoText, sizeof(infoText), s);
   if (ready(now)) {
     snprintf(s, sizeof(s), "a=%d,%d,%d g=%d,%d,%d", latest[0], latest[1], latest[2], latest[3], latest[4], latest[5]);
@@ -640,7 +700,7 @@ bool hex32(const char *text, uint32_t &out) {
   return true;
 }
 
-void beginSession(uint32_t id) {
+void beginSession(uint32_t id, bool gyroClock = false) {
   if (run.running) {
     return answer(id == run.id ? "RUN" : "BUSY");
   }
@@ -654,6 +714,7 @@ void beginSession(uint32_t id) {
   }
   run = {};
   run.id = id;
+  run.gyroClock = gyroClock;
   run.start = nowUs();
   run.running = true;
   liveCursor = 0;
@@ -688,7 +749,8 @@ void handleRequest(const Request &req) {
     return answer(loadFrame(replay, arg) ? "REPLAY" : "LINK");
   }
   if (arg != bootId) return answer("BOOT");
-  if (s[0] == 'S') return beginSession(id);
+  // Only clients opting in via G accept a skew greater than 5 ms.
+  if (s[0] == 'S' || s[0] == 'G') return beginSession(id, s[0] == 'G');
   if (s[0] != 'E') return answer("FORMAT");
   if (id != run.id) return answer("SESSION");
   stopSession();
