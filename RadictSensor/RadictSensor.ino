@@ -22,7 +22,7 @@ constexpr uint32_t periodUs = 10000, toleranceUs = 5000;
 constexpr uint32_t maxSkewUs = 8000, lookaheadUs = 25000;
 constexpr uint16_t capacity = 220;
 constexpr uint8_t batch = 5;
-constexpr uint8_t accel = 1, gyro = 2;
+constexpr uint8_t accel = 1, gyro = 2, stepDetector = 0x18, stepCounter = 0x11;
 
 uint64_t nowUs() {
   return esp_timer_get_time();
@@ -43,14 +43,22 @@ struct __attribute__((packed)) Sample {
   int16_t axis[6];
 };
 
+// Optional T-session trailer after the last populated sample (also on Replay).
+// Detector time is on the same board clock as the IMU, independent of BLE delivery.
+struct __attribute__((packed)) StepData {
+  uint64_t detectorUs;  // 0 if no new event
+  int32_t counter;      // SH-2 cumulative uint16, -1 until the first report
+};
+
 struct __attribute__((packed)) Frame {
   uint32_t session, boot, number, firstSample;
   uint64_t startUs;
   uint8_t count, tickUs, reserved, version;
   Sample samples[batch];
+  StepData steps;
 };
 
-static_assert(sizeof(Sample) == 20 && sizeof(Frame) == 128);
+static_assert(sizeof(Sample) == 20 && offsetof(Frame, steps) == 128 && sizeof(Frame) == 140);
 constexpr uint8_t hasAcc = 1, hasGyro = 2, accLoss = 4, gyroLoss = 8;
 constexpr uint8_t timeGap = 16, restartGap = 32, estimatedTime = 64, clipped = 128;
 
@@ -73,12 +81,17 @@ struct Session {
   uint32_t id, frames, samples, incomplete, imuGaps, resets, txErrors;
   uint64_t start, stop, last, lastTick;
   uint32_t surplus;
-  bool running, gyroClock;
+  bool running, gyroClock, withSteps;
+  uint64_t detectorUs, pendingDetector;
+  int32_t counter;
+  uint32_t lostDetectors;
+  uint8_t detectorSeq;
   uint8_t pendingFlags;
 };
 
 Frame history[capacity], partial;
 Session run = {};
+int32_t chipCounter = -1;
 Stream streams[2];
 uint32_t bootId;
 uint64_t deviceId;
@@ -95,6 +108,10 @@ uint32_t oldest() {
 
 void seal() {
   if (!partial.count) return;
+  if (run.withSteps) {
+    partial.steps = {run.pendingDetector, run.counter};
+    run.pendingDetector = 0;
+  }
   history[run.frames % capacity] = partial;
   ++run.frames;
   partial.count = 0;
@@ -125,7 +142,7 @@ void appendSample(const Report *a, const Report *g) {
   run.lastTick = tick;
   if (partial.count && stamp - partial.startUs > UINT16_MAX) seal();
   if (!partial.count) {
-    partial = {run.id, bootId, run.frames, run.samples, stamp, 0, 1, 0, 2, {}};
+    partial = {run.id, bootId, run.frames, run.samples, stamp, 0, 1, uint8_t(run.withSteps), 2, {}, {}};
   }
   Sample &s = partial.samples[partial.count++];
   s.offsetUs = stamp - partial.startUs;
@@ -344,6 +361,30 @@ int exchangePacket() {
   return valid ? int(incoming) : -1;
 }
 
+void acceptStep(const uint8_t *p, uint64_t stamp) {
+  if (p[0] == stepCounter) {
+    chipCounter = get16(p + 8);
+    if (run.running && run.withSteps && stamp >= run.start) run.counter = chipCounter;
+    return;
+  }
+  if (!run.running || !run.withSteps) return;
+  // CEVA SH-2 Step Detector carries the detection latency in microseconds.
+  const uint32_t latency = get32(p + 4);
+  if (stamp <= latency || stamp - latency < run.start) return;
+  const uint64_t event = stamp - latency;
+  if (run.detectorUs) {
+    if (event <= run.detectorUs || p[1] == run.detectorSeq) return;
+    run.lostDetectors += uint8_t(p[1] - run.detectorSeq - 1);
+  }
+  run.detectorSeq = p[1];
+  run.detectorUs = event;
+  // Default step separation is 300 ms, a 5-sample frame spans ~50 ms.
+  // If SH-2 delivers a burst, seal early or report loss without inventing IMU rows.
+  if (run.pendingDetector) seal();
+  if (run.pendingDetector) ++run.lostDetectors;
+  run.pendingDetector = event;
+}
+
 void parseReports(const uint8_t *p, size_t length, uint64_t irq, bool estimated) {
   int64_t base = 0;
   while (length) {
@@ -352,24 +393,29 @@ void parseReports(const uint8_t *p, size_t length, uint64_t irq, bool estimated)
       else base += int32_t(get32(p + 1));
       p += 5;
       length -= 5;
-    } else if ((*p == accel || *p == gyro) && length >= 10) {
+    } else {
+      // CEVA sh2.c report lengths, including the 4-byte common header.
+      const size_t size = *p == accel || *p == gyro ? 10 :
+                          *p == stepDetector ? 8 : *p == stepCounter ? 12 : 0;
+      if (!size || length < size) {
+        ++badPackets;
+        break;
+      }
       const uint16_t delayTicks = ((p[2] & 0xfc) << 6) | p[3];
       const int64_t stamp = int64_t(irq) + 100 * (base + delayTicks);
       if (stamp > 0 && stamp <= int64_t(irq) + periodUs && stamp >= int64_t(irq) - 500000) {
-        acceptReport(p, stamp, estimated);
+        if (*p == stepDetector || *p == stepCounter) acceptStep(p, stamp);
+        else acceptReport(p, stamp, estimated);
       } else {
         ++badPackets;
       }
-      p += 10;
-      length -= 10;
-    } else {
-      ++badPackets;
-      break;
+      p += size;
+      length -= size;
     }
   }
 }
 
-enum Phase { Search, Resetting, Booting, Identify, AccRange, GyroRange, StartAccel, StartGyro, Streaming };
+enum Phase { Search, Resetting, Booting, Identify, AccRange, GyroRange, StartDetector, StartCounter, StartAccel, StartGyro, Streaming };
 Phase phase = Search;
 
 void offline() {
@@ -388,6 +434,12 @@ void offline() {
     s.lastTime = 0;
     s.inSession = false;
     s.hz = 0;
+  }
+  chipCounter = -1;
+  if (run.running && run.withSteps) {
+    run.counter = -1;
+    if (run.pendingDetector) ++run.lostDetectors;
+    run.pendingDetector = run.detectorUs = 0;
   }
   latestTime = 0;
   configured = false;
@@ -412,8 +464,12 @@ void queueControl(Phase next, const uint8_t *payload, size_t size) {
 
 void enableReport(uint8_t id) {
   uint8_t cmd[17] = {0xfd, id};
-  memcpy(cmd + 5, &periodUs, 4);
-  queueControl(id == accel ? StartAccel : StartGyro, cmd, sizeof(cmd));
+  // Steps are event-driven. Keep the two motion report intervals at 10 ms.
+  const uint32_t interval = (id == stepDetector || id == stepCounter) ? 50000 : periodUs;
+  memcpy(cmd + 5, &interval, 4);
+  const Phase next = id == stepDetector ? StartDetector : id == stepCounter ? StartCounter :
+                     id == accel ? StartAccel : StartGyro;
+  queueControl(next, cmd, sizeof(cmd));
 }
 
 void readRange(bool isGyro) {
@@ -422,7 +478,11 @@ void readRange(bool isGyro) {
 }
 
 void controlSent() {
-  if (phase == StartAccel) {
+  if (phase == StartDetector) {
+    enableReport(stepCounter);
+  } else if (phase == StartCounter) {
+    enableReport(accel);
+  } else if (phase == StartAccel) {
     enableReport(gyro);
   } else if (phase == StartGyro) {
     configuredAt = nowUs();
@@ -454,10 +514,10 @@ void handlePacket(int length) {
       ranges[isGyro] = get32(p + 4 + 4 * (1 - offset));
     }
     if (ranges[isGyro] || (p[1] & 15)) {
-      if (isGyro) enableReport(accel);
+      if (isGyro) enableReport(stepDetector);
       else readRange(true);
     }
-  } else if (configured && (channel == 3 || channel == 4)) {
+  } else if ((configured || phase == StartAccel || phase == StartGyro) && (channel == 3 || channel == 4)) {
     parseReports(p, length - 4, packetTime, timeEstimated);
   }
 }
@@ -485,7 +545,7 @@ void serviceImu() {
   }
   if (!configured && now >= retryAt) {
     if (!control[0] && phase == AccRange) readRange(true);
-    else if (!control[0] && phase == GyroRange) enableReport(accel);
+    else if (!control[0] && phase == GyroRange) enableReport(stepDetector);
     else {
       ++busErrors;
       return offline();
@@ -636,10 +696,15 @@ void updateStatus() {
     streams[0].lost, streams[1].lost, streams[0].hz, streams[1].hz,
     busErrors, badPackets, run.txErrors, rejected.load(), run.start, run.stop, liveCursor, ESP.getFreeHeap(), ESP.getMinFreeHeap(),
     run.gyroClock ? "gyro" : "raw", run.surplus);
+  if (run.withSteps) {
+    const size_t n = strlen(s);
+    snprintf(s + n, sizeof(s) - n, " sc=%ld sd_tail=%llu sd_lost=%lu",
+             run.counter, run.pendingDetector, run.lostDetectors);
+  }
   cacheText(statusText, sizeof(statusText), s);
   snprintf(s, sizeof(s),
-    "fw=2.2 proto=2 part=%08lX reports=01,02 q=8,9 units=m/s2,rad/s axes=XYZ,XYZ "
-    "rangeQ=%lu,%lu target_us=10000 tolerance_us=5000 tick_us=1 capacity=%u gyro_sync_us=%lu",
+    "fw=2.3 proto=2 part=%08lX reports=01,02 q=8,9 units=m/s2,rad/s axes=XYZ,XYZ "
+    "rangeQ=%lu,%lu target_us=10000 tolerance_us=5000 tick_us=1 capacity=%u gyro_sync_us=%lu steps=18,11",
     product, ranges[0], ranges[1], capacity, maxSkewUs);
   cacheText(infoText, sizeof(infoText), s);
   if (ready(now)) {
@@ -662,6 +727,11 @@ bool loadFrame(Transfer &tx, uint32_t number) {
   if (mtu < 23) return false;
   tx.data = history[number % capacity];
   tx.bytes = offsetof(Frame, samples) + tx.data.count * sizeof(Sample);
+  if (tx.data.reserved == 1) {
+    // A short final frame has fewer than five samples. Omit the unused slots.
+    memmove(reinterpret_cast<uint8_t *>(&tx.data) + tx.bytes, &tx.data.steps, sizeof(StepData));
+    tx.bytes += sizeof(StepData);
+  }
   tx.chunk = min(uint16_t(mtu - 9), tx.bytes);
   tx.index = 0;
   tx.total = (tx.bytes + tx.chunk - 1) / tx.chunk;
@@ -724,7 +794,7 @@ bool hex32(const char *text, uint32_t &out) {
   return true;
 }
 
-void beginSession(uint32_t id, bool gyroClock = false) {
+void beginSession(uint32_t id, bool gyroClock = false, bool withSteps = false) {
   if (run.running) {
     return answer(id == run.id ? "RUN" : "BUSY");
   }
@@ -739,6 +809,8 @@ void beginSession(uint32_t id, bool gyroClock = false) {
   run = {};
   run.id = id;
   run.gyroClock = gyroClock;
+  run.withSteps = withSteps;
+  run.counter = chipCounter;
   run.start = nowUs();
   run.running = true;
   liveCursor = 0;
@@ -773,7 +845,8 @@ void handleRequest(const Request &req) {
     return answer(loadFrame(replay, arg) ? "REPLAY" : "LINK");
   }
   if (arg != bootId) return answer("BOOT");
-  // Only clients opting in via G accept a skew greater than 5 ms.
+  // Only T opts into the trailer. S and G keep their original byte layout.
+  if (s[0] == 'T') return beginSession(id, true, true);
   if (s[0] == 'S' || s[0] == 'G') return beginSession(id, s[0] == 'G');
   if (s[0] != 'E') return answer("FORMAT");
   if (id != run.id) return answer("SESSION");
